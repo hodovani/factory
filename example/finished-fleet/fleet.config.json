@@ -1,0 +1,12 @@
+{
+  "roles": { "default": "claude" },
+  "agents": {
+    "claude": { "command": "claude", "readOnly": "claude --disallowedTools \"Edit,Write,NotebookEdit\"" },
+    "codex": { "command": "codex --no-daemon -c check_for_update_on_startup=false", "readOnly": "codex --no-daemon -c check_for_update_on_startup=false --sandbox read-only" },
+    "muse": { "command": "muse" },
+    "opencode": { "command": "opencode", "ready": "quiet" },
+    "gemini": { "command": "gemini", "ready": "quiet" }
+  },
+  "builders": 3,
+  "stalledMinutes": 15
+}
