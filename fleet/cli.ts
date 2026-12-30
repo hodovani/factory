@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { basename, delimiter, join, resolve } from "node:path";
 import { connect, HcError, type Rpc } from "./hc.ts";
+import { backlog, finishTask, formatBacklog, readTasks } from "./tasks.ts";
 
 const roles = ["lead", "builder", "reviewer", "critic"] as const;
 type Role = typeof roles[number];
@@ -141,9 +142,17 @@ function setup(config: Config) {
 }
 
 async function main([command, role, task, ...extra]: string[]) {
+  if (command === "backlog" && role === undefined) {
+    console.log(formatBacklog(backlog(await readTasks(root))));
+    return;
+  }
+  if (command === "finish" && role !== undefined && task === undefined) {
+    console.log(await finishTask(root, role) ? `Finished ${role}.` : `${role} is already complete.`);
+    return;
+  }
   if (!((command === "setup" && role === undefined) ||
       (command === "start" && isRole(role) && text(task) && extra.length === 0))) {
-    throw new Error('Use bun fleet setup or bun fleet start <role> "text".');
+    throw new Error('Use bun fleet setup, start <role> "text", backlog, or finish <task>.');
   }
   const config = parseConfig(await Bun.file(join(root, "fleet.config.json")).json());
   if (command === "setup") return setup(config);
