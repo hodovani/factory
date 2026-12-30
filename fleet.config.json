@@ -1,0 +1,16 @@
+{
+  "roles": {
+    "lead": "codex",
+    "builder": "codex",
+    "reviewer": "codex",
+    "critic": "codex"
+  },
+  "agents": {
+    "codex": {
+      "start": "codex --no-daemon -c check_for_update_on_startup=false",
+      "readOnly": "codex --no-daemon -c check_for_update_on_startup=false --sandbox read-only"
+    }
+  },
+  "builders": 3,
+  "stalledMinutes": 15
+}
