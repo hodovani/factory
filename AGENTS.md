@@ -36,8 +36,12 @@ Read `specs/001-fleet/spec.md` before you change fleet behavior.
 - Run `bun fleet answer Q1 2` to select an option. You can also enter text.
 - Run `bun fleet report "result, files, checks, open questions"` to report to the lead.
 - Use `bun fleet send t002 "text"` when you are the lead.
+- Run `bun fleet check-task T002` to check the task commit in its worktree.
+- Run `bun fleet review-task T002 <commit> pass` after you read the review. Use `fail` to clear approval.
+- If the sandbox blocks Herdr Core, request Codex approval for the exact command. Keep the sandbox enabled.
 - If an agent needs a person, ask the maintainer to open it with `hc attach <name>`.
-- Run `bun fleet finish T002` after the branch merges into the feature branch.
+- If the view shows an unconfirmed delivery, check the agent's draft. Then use `bun fleet resolve-delivery <id> retry` or `clear`.
+- Run `bun fleet finish T002` after the checked and reviewed commit merges into the feature branch.
 - Run `bun fleet down` to stop this clone's fleet.
 
 ## Git and data

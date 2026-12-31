@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import { parseConfig, sendFirstTask, validateRole } from "./cli.ts";
+import { parseConfig, validateRole } from "./cli.ts";
 import { HcError, type Rpc } from "./hc.ts";
+import { deliver } from "./messages.ts";
 
 test("role files contain one to ten lines", async () => {
   for (const role of ["lead", "builder", "reviewer", "critic"]) {
@@ -27,21 +28,16 @@ test.each([
   { status: { state: "blocked" }, records: {} },
   { status: null, records: { question: { state: "blocked" } } },
 ])("an agent with an open question gets no text or keys (%j)", async (question) => {
-  let time = 0;
   const methods: string[] = [];
   const rpc: Rpc = async <T>(method: string) => {
     methods.push(method);
     return { state: "live", ...question } as T;
   };
-  await expect(sendFirstTask(rpc, "t1", "test-critic", "Say hello", undefined, {
-    now: () => time,
-    pause: async () => { time += 60_000; },
-  })).rejects.toThrow("five minutes");
-  expect(methods).toEqual(Array(5).fill("terminal.get"));
+  expect(await deliver(rpc, { to: "t1", text: "Say hello", first: true }, "t1")).toBe(false);
+  expect(methods).toEqual(["terminal.get"]);
 });
 
 test("send waits for the question to clear and skips Enter if a question opens again", async () => {
-  let time = 0;
   const methods: string[] = [];
   const statuses = [
     { status: { state: "blocked" } },
@@ -52,27 +48,25 @@ test("send waits for the question to clear and skips Enter if a question opens a
     methods.push(method);
     return { state: "live", ...(method === "terminal.get" ? statuses.shift() : {}) } as T;
   };
-  await sendFirstTask(rpc, "t1", "test-critic", "Say hello", undefined, {
-    now: () => time,
-    pause: async (ms) => { time += ms; },
-  });
+  const first = { to: "t1", text: "Say hello", first: true };
+  expect(await deliver(rpc, first, "t1")).toBe(false);
+  expect(await deliver(rpc, first, "t1", { pause: async () => {} })).toBe(false);
   expect(methods).toEqual(["terminal.get", "terminal.get", "terminal.send", "terminal.get"]);
 });
 
 test("a startup refusal triggers a fresh status check before retry", async () => {
-  let time = 0;
   const methods: string[] = [];
   const rpc: Rpc = async <T>(method: string) => {
     methods.push(method);
     if (methods.length === 2) throw new HcError("its output has not settled", "unavailable");
+    if (method === "terminal.send") return { started: true } as T;
     return {
       state: "live",
       status: { state: methods.length < 5 ? "idle" : "working" },
     } as T;
   };
-  await sendFirstTask(rpc, "t1", "test-critic", "Say hello", undefined, {
-    now: () => time,
-    pause: async (ms) => { time += ms; },
-  });
-  expect(methods).toEqual(["terminal.get", "terminal.send", "terminal.get", "terminal.send", "terminal.get"]);
+  const first = { to: "t1", text: "Say hello", first: true };
+  expect(await deliver(rpc, first, "t1")).toBe(false);
+  expect(await deliver(rpc, first, "t1")).toBe(true);
+  expect(methods).toEqual(["terminal.get", "terminal.send", "terminal.get", "terminal.send"]);
 });

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { demoData } from "./view-demo.ts";
 import { formatView, safeText } from "./view-format.ts";
-import { nextCron, parseUsage, pullStatus } from "./view-data.ts";
+import { github, nextCron, parseUsage, pullStatus } from "./view-data.ts";
 import { changes, keyAction } from "./view.ts";
 
 test.each([[60, 20], [106, 40], [200, 90]])("fits every line to %i by %i terminal cells", (width, height) => {
@@ -79,4 +79,30 @@ test("normalizes usage windows even when primary is weekly or secondary is null"
   expect(parseUsage({ primary: weekly, secondary: { window_minutes: 300, used_percent: 31 } })
     .map((item) => item.windowMinutes)).toEqual([300, 10080]);
   expect(parseUsage({ five_hour: { used_percentage: 12 } })[0]).toMatchObject({ windowMinutes: 300, percent: 12 });
+});
+
+test("activity switches to local commits when GitHub goes offline and returns on recovery", async () => {
+  const data = demoData();
+  const root = import.meta.dir;
+  const repo = { root, name: "test", common: "", hash: "" };
+  let offline = false;
+  const at = data.now - 1000;
+  const run = async (_root: string, args: string[]) => {
+    if (args[1] === "remote") return "origin https://github.com/example/factory.git (fetch)";
+    if (args[1] === "log") return String(at / 1000);
+    if (offline) throw new Error("Offline");
+    return args.includes("merged") ? JSON.stringify([{ mergedAt: new Date(at).toISOString() }])
+      : JSON.stringify([{ number: 42, title: "Test", headRefName: "T001" }]);
+  };
+  await github(repo, data, run, true);
+  expect(data.activity).toEqual({ kind: "merged", times: [at] });
+  offline = true;
+  await github(repo, data, run, true);
+  expect(data.activity).toEqual({ kind: "commits", times: [at] });
+  expect(data.pulls?.[0].number).toBe(42);
+  expect(data.warnings.github).toBe("GitHub data is stale");
+  offline = false;
+  await github(repo, data, run, true);
+  expect(data.activity?.kind).toBe("merged");
+  expect(data.warnings.github).toBeUndefined();
 });

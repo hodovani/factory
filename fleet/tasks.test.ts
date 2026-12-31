@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { backlog, finishTask, formatBacklog, parseTasks, readTasks, recordTaskBase } from "./tasks.ts";
+import { backlog, finishTask, formatBacklog, parseTasks, readTasks, recordTaskBase, recordTaskProof } from "./tasks.ts";
 
 const file = "specs/001-test/tasks.md";
 const fixture = [
@@ -96,8 +96,27 @@ test("finish commits only the task file after merge and can be repeated", async 
     git("commit", "-m", "Complete task work");
     git("switch", "feature");
     git("merge", "--no-ff", "--no-edit", "T001");
+    const tip = git("rev-parse", "T001");
+    await expect(finishTask(root, "T001")).rejects.toThrow("check-task");
+    recordTaskProof(root, "T001", "checked", tip);
+    await expect(finishTask(root, "T001")).rejects.toThrow("review-task");
+    recordTaskProof(root, "T001", "reviewed", tip);
+    git("switch", "T001");
+    git("commit", "--allow-empty", "-m", "Update the reviewed task");
+    git("switch", "feature");
+    git("merge", "--no-ff", "--no-edit", "T001");
+    await expect(finishTask(root, "T001")).rejects.toThrow("check-task");
+    const next = git("rev-parse", "T001");
+    recordTaskProof(root, "T001", "checked", next);
+    await expect(finishTask(root, "T001")).rejects.toThrow("review-task");
+    recordTaskProof(root, "T001", "reviewed", next);
     writeFileSync(join(root, "unrelated.txt"), "Keep staged\n");
     git("add", "--", "unrelated.txt");
+    await expect(finishTask(root, "T001", async () => {
+      git("branch", "-f", "T001", tip);
+    })).rejects.toThrow("changed during completion");
+    expect((await readTasks(root))[0].done).toBe(false);
+    git("branch", "-f", "T001", next);
     expect(await finishTask(root, "T001")).toBe(true);
     expect((await readTasks(root))[0].done).toBe(true);
     expect(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")).toBe(file);

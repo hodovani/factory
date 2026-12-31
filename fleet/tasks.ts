@@ -123,7 +123,23 @@ function commitFor(root: string, ref: string, missing: string): string {
   return result.stdout.toString().trim();
 }
 
-export async function finishTask(root: string, id: string): Promise<boolean> {
+export function taskTip(root: string, id: string): string {
+  baseRef(id);
+  return commitFor(root, `refs/heads/${id}`, `Branch ${id} does not exist.`);
+}
+
+export function recordTaskProof(root: string, id: string, kind: "checked" | "reviewed", tip?: string) {
+  const current = taskTip(root, id);
+  const ref = `refs/fleet/${kind}/${id}`;
+  if (tip === undefined) {
+    gitText(root, "update-ref", "-d", ref);
+  } else {
+    if (tip !== current) throw new Error(`The tip of ${id} changed. Check and review the current commit.`);
+    gitText(root, "update-ref", ref, current);
+  }
+}
+
+export async function finishTask(root: string, id: string, stopAgents?: () => Promise<void>): Promise<boolean> {
   const base = baseRef(id);
   const lock = gitText(root, "rev-parse", "--path-format=absolute", "--git-path", "fleet-finish.lock");
   let fd: number;
@@ -148,9 +164,26 @@ export async function finishTask(root: string, id: string): Promise<boolean> {
     if (git(root, "merge-base", "--is-ancestor", tip, "HEAD").exitCode !== 0) {
       throw new Error(`Merge branch ${id} into the current branch before you finish the task.`);
     }
+    const requireProof = () => {
+      for (const [kind, command] of [
+        ["checked", `check-task ${id}`], ["reviewed", `review-task ${id} ${tip} pass`],
+      ] as const) {
+        const proof = git(root, "rev-parse", "--verify", "--quiet", `refs/fleet/${kind}/${id}`);
+        if (proof.exitCode !== 0 || proof.stdout.toString().trim() !== tip) {
+          throw new Error(`Run bun fleet ${command} after you verify commit ${tip}.`);
+        }
+      }
+    };
+    requireProof();
     if (gitText(root, "status", "--porcelain", "--", task.file)) {
       throw new Error(`Commit or move changes in ${task.file} before you finish the task.`);
     }
+    await stopAgents?.();
+    if (taskTip(root, id) !== tip || git(root, "merge-base", "--is-ancestor", tip, "HEAD").exitCode !== 0 ||
+        gitText(root, "status", "--porcelain", "--", task.file)) {
+      throw new Error(`Task ${id} changed during completion. Check it again.`);
+    }
+    requireProof();
     const file = resolve(root, task.file);
     const original = readFileSync(file, "utf8");
     const lines = original.split("\n");

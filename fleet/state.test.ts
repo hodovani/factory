@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HcError, type Rpc } from "./hc.ts";
-import { acceptMessage, answer, deliver, drainOutboxes, envelope, parseMessage, writeOutbox } from "./messages.ts";
-import { State, type FleetState, type Terminal } from "./state.ts";
-import { agentStatus, collectNotices } from "./watchdog.ts";
+import { fleetOperator } from "./cli.ts";
+import { HcConnectionError, HcError, type Rpc } from "./hc.ts";
+import { acceptMessage, answer, deliver, drainOutboxes, envelope, parseMessage, uncertainDelivery, writeOutbox } from "./messages.ts";
+import { State, type Delivery, type FleetState, type Paste, type Terminal } from "./state.ts";
+import { agentStatus, claimDelivery, collectNotices, sameDelivery } from "./watchdog.ts";
 
 const name = "fleet-test-abcdef0";
 function terminal(input: Partial<Terminal> = {}): Terminal {
@@ -78,6 +79,71 @@ test("delivery checks blocked records before sending a queued answer", async () 
   };
   expect(await deliver(rpc, { to: "t1", text: "Answer" }, "t1")).toBe(false);
   expect(calls).toEqual(["terminal.get"]);
+});
+
+test("a blocked pasted answer resumes with Enter and does not paste twice", async () => {
+  const methods: string[] = [];
+  const screens = [
+    terminal({ turn: 1, status: { state: "idle" } }),
+    terminal({ turn: 1, status: { state: "blocked" } }),
+    terminal({ turn: 1, status: { state: "idle" } }),
+    terminal({ turn: 2, status: { state: "working" } }),
+  ];
+  const rpc: Rpc = async <T>(method: string) => {
+    methods.push(method);
+    if (method === "terminal.get") return screens.shift() as T;
+    return { started: false } as T;
+  };
+  const item: Delivery = { to: "t1", text: "Answer" };
+  const options = { pause: async () => {}, checkpoint: async (paste: Paste | undefined) => {
+    item.pasted = paste;
+  } };
+  expect(await deliver(rpc, item, "t1", options)).toBe(false);
+  expect(item.pasted?.turn).toBe(1);
+  expect(await deliver(rpc, item, "t1", options)).toBe(true);
+  expect(methods.filter((method) => method === "terminal.send")).toHaveLength(1);
+  expect(methods.filter((method) => method === "terminal.keys")).toHaveLength(1);
+});
+
+test("a watchdog restart does not resend an uncertain terminal RPC or press Enter blindly", async () => {
+  const methods: string[] = [];
+  const item: Delivery = { to: "t1", text: "Answer" };
+  const rpc: Rpc = async <T>(method: string) => {
+    methods.push(method);
+    if (method === "terminal.send") throw new HcConnectionError("Connection closed during the send.");
+    return terminal({ turn: 1, status: { state: "idle" } }) as T;
+  };
+  await expect(deliver(rpc, item, "t1", { checkpoint: async (paste) => { item.pasted = paste; } }))
+    .rejects.toThrow("Connection closed");
+  expect(item.pasted?.sending).toBe(true);
+  expect(await deliver(rpc, item, "t1")).toBe(false);
+  expect(uncertainDelivery(item, Date.now() + 16_000)).toBe(true);
+  expect(methods).toEqual(["terminal.get", "terminal.send", "terminal.get"]);
+});
+
+test("a replacement watchdog can claim delivery after an abandoned lease expires", async () => {
+  const { value } = await fixture().state.read();
+  value.pending.answer = { to: "t1", text: "Pending answer" };
+  expect(claimDelivery(value, "stopped", 100)).toBe(true);
+  expect(claimDelivery(value, "replacement", 101)).toBe(false);
+  expect(claimDelivery(value, "replacement", 30_101)).toBe(true);
+  expect(value.pending.answer.text).toBe("Pending answer");
+});
+
+test("delivery checkpoints survive Herdr Core reordering document fields", () => {
+  const saved = { to: "t1", text: "Answer", pasted: { terminal: "t1", turn: 1, at: 100 } };
+  const fromCore = { pasted: { at: 100, terminal: "t1", turn: 1 }, text: "Answer", to: "t1" };
+  expect(sameDelivery(fromCore, saved)).toBe(true);
+  expect(sameDelivery({ ...fromCore, pasted: { ...fromCore.pasted, nudged: true } }, saved)).toBe(false);
+});
+
+test("a sandboxed lead gets a native approval instruction and an authorized lead can retry", async () => {
+  const denied: Rpc = async () => { throw new HcConnectionError("Connection closed."); };
+  await expect(fleetOperator(denied, name, "t1")).rejects.toThrow("Request approval in Codex");
+  const allowed: Rpc = async <T>() => terminal({ labels: { fleet: name, role: "lead" } }) as T;
+  expect((await fleetOperator(allowed, name, "t1", true))?.address).toBe("t1");
+  const builder: Rpc = async <T>() => terminal() as T;
+  await expect(fleetOperator(builder, name, "t1")).rejects.toThrow("Only the lead or maintainer");
 });
 
 test("the outbox accepts an agent only in its own worktree and deduplicates replay", async () => {

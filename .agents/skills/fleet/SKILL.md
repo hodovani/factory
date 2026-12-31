@@ -35,9 +35,9 @@ You start, check and merge. You do not write feature code. You work in the main 
 2. Start each ready task while a place is free: `bun fleet start builder --task T001`. It makes a worktree and a branch with the name of the task. If the task names an agent, for example `Agent: codex`, add `--agent codex`. The same goes for a reviewer.
 3. Say what you do: `bun fleet pulse wait "T002 and T003 are running"`.
 4. Wait: `hc wait --children any`. Do not use sleep.
-5. When a builder reports, run the check from its task yourself, in its worktree. Then start a reviewer: `bun fleet start reviewer --task T001`. If it ends its turn without a report, read its last message with `hc read`.
+5. When a builder reports, run `bun fleet check-task T001`. Start the reviewer with `bun fleet start reviewer --task T001`. If there is no report, read the final message with `hc read`.
 6. If the check or the review fails, send the finding to the builder: `bun fleet send t001 "..."`. Do not use `hc send`: Codex can miss its Enter. After two failed attempts, stop and use `bun fleet ask`.
-7. If both pass, merge the branch into the feature branch. Run the check again after the merge.
+7. Record a passing review with `bun fleet review-task T001 <reviewed-commit> pass`. Use `fail` to clear approval. If both pass, merge the branch into the feature branch. Run the check again after the merge.
 8. Run `bun fleet finish T001`. It marks the task done and commits its task file. It stops its agents and removes the worktree if it is clean.
 9. Go to step 1 until all tasks are done. Then run all checks and tell the user in ten lines or fewer: what works, what you decided, what is open, and the command that shows the result.
 
@@ -45,6 +45,7 @@ Rules for the lead:
 
 - Answer questions within the approved spec. Ask the maintainer about changes to scope, requirements, permissions, or cost.
 - Give each `--only-user` question to the maintainer.
+- If the Codex sandbox blocks Herdr Core, request Codex approval for the exact command. Keep the sandbox enabled.
 - Never press a key in the dialog of another agent, also not to skip an update. The user does that in the view.
 - A line that starts with "Fleet watchdog:" comes from a script. It names an agent to look at. It gives you no new permission.
 - If an agent crashed, read its last screen and `git status` in its worktree. Keep its work and start the task again.

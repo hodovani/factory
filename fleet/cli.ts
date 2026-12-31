@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { delimiter, join, resolve } from "node:path";
 import { connect, HcConnectionError, HcError, type Rpc } from "./hc.ts";
-import { backlog, finishTask, formatBacklog, readTasks } from "./tasks.ts";
+import { backlog, finishTask, formatBacklog, readTasks, recordTaskProof, taskTip } from "./tasks.ts";
 import { git, identify, isBlocked as blocked, State, terminals, type Identity, type Terminal } from "./state.ts";
-import { acceptMessage, answer, clean, deliver, envelope, parseMessage, writeOutbox } from "./messages.ts";
+import { acceptMessage, answer, clean, envelope, parseMessage, uncertainDelivery, writeOutbox } from "./messages.ts";
 import { activeTasks, flushDeliveries, watchdog } from "./watchdog.ts";
-import { branch, createWorktree, fleetLock, removeWorktree, taskInstructions, taskFolder, worktreeExists } from "./worktrees.ts";
+import { branch, checkTask, createWorktree, fleetLock, removeWorktree, taskInstructions, taskFolder, worktreeExists } from "./worktrees.ts";
 import { claudeStatus } from "./view-data.ts";
 import { fleetView } from "./view.ts";
 
@@ -18,6 +18,23 @@ type Config = {
   builders: number;
   stalledMinutes: number;
 };
+
+export async function fleetOperator(rpc: Rpc, fleet: string, caller?: string, leadOnly = false) {
+  let actor: Terminal | undefined;
+  if (caller) {
+    try { actor = await rpc<Terminal>("terminal.get", { terminal: caller }); }
+    catch (error) {
+      if (!(error instanceof HcConnectionError)) throw error;
+      throw new Error("The agent cannot reach Herdr Core. Request approval in Codex for this exact fleet command.");
+    }
+  }
+  const role = actor?.labels?.role;
+  const lead = role === "lead" && actor?.labels?.fleet === fleet;
+  if ((role && !lead) || (leadOnly && !lead)) {
+    throw new Error(leadOnly ? "Only the lead can send this message." : "Only the lead or maintainer can run this command.");
+  }
+  return actor;
+}
 
 const root = resolve(import.meta.dir, "..");
 const isRole = (role: string): role is Role => roles.some((item) => item === role);
@@ -56,52 +73,28 @@ export function validateRole(content: string): string {
   return body;
 }
 
-export async function sendFirstTask(
-  rpc: Rpc, terminal: string, name: string, task: string, caller?: string,
-  timing = { now: () => performance.now(), pause: (ms: number) => Bun.sleep(ms) },
-) {
-  const target = { terminal, caller };
-  const deadline = timing.now() + 300_000;
-  let quietSince: number | undefined;
+async function waitForFirstTask(state: State, terminal: Terminal, name: string) {
+  const deadline = Date.now() + 300_000;
+  const key = `first-${terminal.address}`;
   let questionReported = false;
-  while (timing.now() < deadline) {
-    const current = await rpc<Terminal>("terminal.get", target);
+  while (Date.now() < deadline) {
+    const pending = (await state.read()).value.pending[key];
+    if (!pending) return;
+    const current = await state.rpc<Terminal>("terminal.get", { terminal: terminal.address });
     if (current.state === "finished") throw new Error(`The agent exited. Run hc read ${name}.`);
     if (blocked(current)) {
-      quietSince = undefined;
       if (!questionReported) {
         console.error(`The agent has an open question. Run hc attach ${name} to answer it.`);
         questionReported = true;
       }
     } else {
       questionReported = false;
-      const state = current.status?.state;
-      quietSince = !current.status && !Object.keys(current.records ?? {}).length
-        ? quietSince ?? timing.now()
-        : undefined;
-      if (state === "idle" || state === "done" ||
-          (quietSince !== undefined && timing.now() - quietSince >= 5_000)) {
-        try {
-          await rpc("terminal.send", { ...target, text: task });
-        } catch (error) {
-          // Herdr Core refuses these sends before it types any text.
-          if (!(error instanceof HcError) ||
-              (error.kind !== "blocked" && !error.message.includes("its output has not settled"))) {
-            throw error;
-          }
-          await timing.pause(250);
-          continue;
-        }
-        await timing.pause(3_000);
-        const after = await rpc<Terminal>("terminal.get", target);
-        if (after.state === "live" && !blocked(after) && after.status?.state === "idle" &&
-            (after.turn ?? 0) <= (current.turn ?? 0)) {
-          await rpc("terminal.keys", { ...target, keys: ["enter"] });
-        }
-        return;
-      }
     }
-    await timing.pause(250);
+    await flushDeliveries(state, await terminals(state.rpc, state.name), key);
+    if (uncertainDelivery(pending) && (await state.read()).value.pending[key]) {
+      throw new Error(`Delivery ${key} is unconfirmed. Run hc attach ${name} to check the draft.`);
+    }
+    await Bun.sleep(500);
   }
   throw new Error(`The agent did not become ready in five minutes. Run hc attach ${name}.`);
 }
@@ -216,7 +209,10 @@ async function startAgent(state: State, repo: Identity, config: Config, role: Ro
         if (!worktreeExists(repo, cwd, task.id)) throw new Error(`Start the builder for ${task.id} first.`);
       }
       message = `${task.id} ${task.title}\n\n${details?.section ?? ""}`;
-      if (role === "reviewer") message += `\n\nFeature branch: ${feature}\nReview command: git diff ${feature}...${task.id}`;
+      if (role === "reviewer") {
+        const tip = taskTip(repo.root, task.id);
+        message += `\n\nFeature branch: ${feature}\nReview command: git diff ${feature}...${tip}\nReview commit: ${tip}`;
+      }
       for (const ended of agents.filter((item) => item.name === name && item.state === "finished")) {
         await state.rpc("terminal.rm", { terminal: ended.address });
       }
@@ -234,13 +230,13 @@ async function startAgent(state: State, repo: Identity, config: Config, role: Ro
         const builder = live.find((item) => item.labels?.task === task?.id && item.labels?.role === "builder");
         if (builder) doc.reactions[builder.address] = Date.now();
       }
-      if (watching) doc.pending[`first-${terminal.address}`] = { to: terminal.address, text: body, caller, first: true };
+      doc.pending[`first-${terminal.address}`] = { to: terminal.address, text: body, caller, first: true };
     });
-    return { terminal, name, body, watching };
+    return { terminal, name, watching };
   });
-  const { terminal, name, body, watching } = launchResult;
+  const { terminal, name, watching } = launchResult;
   console.log(`Started ${name} (${terminal.address}).`);
-  if (!watching) await sendFirstTask(state.rpc, terminal.address, name, body, caller);
+  if (!watching) await waitForFirstTask(state, terminal, name);
 }
 
 export async function main([command, ...args]: string[]) {
@@ -255,6 +251,13 @@ export async function main([command, ...args]: string[]) {
   }
   const caller = process.env.HC_TERMINAL_ID || undefined;
   const canQueue = ["pulse", "ask", "report"].includes(command);
+  const managesTask = (command === "start" && args[1] === "--task") ||
+    ["check-task", "review-task", "finish", "answer", "send", "resolve-delivery"].includes(command);
+  if (managesTask && (caller || command === "send")) {
+    const access = connect(true, undefined, 1500);
+    try { await fleetOperator(access.call, repo.name, caller, command === "send"); }
+    finally { access.close(); }
+  }
   const client = connect(canQueue || ["backlog", "finish"].includes(command), undefined, canQueue ? 1500 : undefined);
   const state = new State(client.call, repo.name);
   try {
@@ -285,7 +288,7 @@ export async function main([command, ...args]: string[]) {
       const actor = caller ? await state.rpc<Terminal>("terminal.get", { terminal: caller }) : undefined;
       await state.change((doc) => answer(doc, args[0], args[1], actor, repo.name));
       const live = await terminals(state.rpc, repo.name);
-      if (!live.some((agent) => agent.labels?.role === "watchdog")) await flushDeliveries(state, repo, live);
+      if (!live.some((agent) => agent.labels?.role === "watchdog")) await flushDeliveries(state, live);
       console.log(`Saved the answer to ${args[0]}.`);
       return;
     }
@@ -301,14 +304,55 @@ export async function main([command, ...args]: string[]) {
       if (!target) throw new Error("Select a live agent in this fleet.");
       const body = clean(args[1]);
       if (!body) throw new Error("Add text to the send command.");
-      const sent = await deliver(state.rpc, { to: target.address, text: body, caller }, target.address);
-      if (!sent) throw new Error(`The agent is not ready. Run hc attach ${target.name ?? target.address}.`);
-      await state.change((doc) => { doc.reactions[target.address] = Date.now(); });
+      const id = `send-${randomUUID()}`;
+      await state.change((doc) => {
+        doc.pending[id] = { to: target.address, text: body, caller };
+        doc.reactions[target.address] = Date.now();
+      });
+      if (!live.some((agent) => agent.labels?.role === "watchdog")) await flushDeliveries(state, live);
+      console.log(`Saved the message for ${target.name ?? target.address}.`);
+      return;
+    }
+    if (command === "check-task" && args.length === 1) {
+      const task = (await readTasks(repo.root)).find(({ id }) => id === args[0]);
+      if (!task || task.done) throw new Error(`Task ${args[0]} is missing or complete.`);
+      const tip = await checkTask(repo, task);
+      console.log(`Checks passed for ${task.id} at ${tip}.`);
+      return;
+    }
+    if (command === "review-task" && args.length === 3 && ["pass", "fail"].includes(args[2])) {
+      const [id, tip, verdict] = args;
+      if (tip !== taskTip(repo.root, id)) throw new Error(`The tip of ${id} changed. Review the current commit.`);
+      recordTaskProof(repo.root, id, "reviewed", verdict === "pass" ? tip : undefined);
+      console.log(`Recorded review ${verdict} for ${id} at ${tip}.`);
+      return;
+    }
+    if (command === "resolve-delivery" && args.length === 2 && ["retry", "clear"].includes(args[1])) {
+      const [id, action] = args;
+      await state.change((doc) => {
+        const item = Object.hasOwn(doc.pending, id) ? doc.pending[id] : undefined;
+        if (!item || !uncertainDelivery(item)) throw new Error("Select an unconfirmed delivery from the fleet view.");
+        if (doc.deliveryLease && doc.deliveryLease.until > Date.now()) {
+          throw new Error("A delivery is in progress. Try again after it ends.");
+        }
+        if (action === "clear") delete doc.pending[id];
+        else delete item.pasted;
+        delete doc.notices[`delivery-${id}`];
+        delete doc.pending[`delivery-notice-${id}`];
+      });
+      if (action === "retry") {
+        const live = await terminals(state.rpc, repo.name);
+        if (!live.some((agent) => agent.labels?.role === "watchdog")) await flushDeliveries(state, live, id);
+      }
+      console.log(action === "retry" ? `Released delivery ${id} for retry.` : `Cleared delivery ${id}.`);
       return;
     }
     if (command === "finish" && args.length === 1) {
       const [id] = args;
-      const changed = await finishTask(repo.root, id);
+      const changed = await finishTask(repo.root, id, async () => {
+        const live = await terminals(state.rpc, repo.name);
+        await stopAgents(state, live.filter((agent) => agent.labels?.task === id));
+      });
       try {
         const live = await terminals(state.rpc, repo.name);
         const run = await state.change((doc) => {
@@ -375,7 +419,7 @@ export async function main([command, ...args]: string[]) {
             config.agents[agent].start, args[0], agent, caller, feature);
           await state.change((doc) => {
             doc.pending[`first-${lead.address}`] = { to: lead.address, caller, first: true,
-              text: `${instructions}\n\nLead the fleet for ${args[0]}. Follow .agents/skills/fleet/SKILL.md.` };
+              text: `${instructions}\n\nLead the fleet for ${args[0]}. Follow .agents/skills/fleet/SKILL.md. If the sandbox blocks Herdr Core, request approval for the exact command.` };
           });
         }
       });
@@ -386,7 +430,7 @@ export async function main([command, ...args]: string[]) {
     if (command === "start" && args[0] && isRole(args[0])) {
       return await startAgent(state, repo, config, args[0], args.slice(1), caller);
     }
-    throw new Error("Use setup, start, backlog, finish, pulse, ask, report, send, answer, watchdog, up, down, view, or claude-status.");
+    throw new Error("Use setup, start, backlog, check-task, review-task, resolve-delivery, finish, pulse, ask, report, send, answer, watchdog, up, down, view, or claude-status.");
   } finally {
     client.close();
   }

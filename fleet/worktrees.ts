@@ -1,9 +1,9 @@
 import { closeSync, existsSync, openSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { git, type Identity, type TaskRun } from "./state.ts";
-import { recordTaskBase, type Task } from "./tasks.ts";
+import { recordTaskBase, recordTaskProof, taskTip, type Task } from "./tasks.ts";
 
-export async function fleetLock<T>(repo: Identity, name: "launch" | "delivery", run: () => Promise<T>): Promise<T> {
+export async function fleetLock<T>(repo: Identity, name: "launch", run: () => Promise<T>): Promise<T> {
   const path = join(repo.common, `fleet-${name}.lock`);
   let fd: number;
   try {
@@ -73,5 +73,26 @@ export async function taskInstructions(root: string, task: Task) {
   const next = remainder.findIndex((line) => /^## /.test(line));
   const section = remainder.slice(0, next < 0 ? undefined : next).join("\n").trim();
   const agent = /^(?:- )?Agent: `?([a-z0-9_-]+)`?\s*$/m.exec(section)?.[1];
-  return { section, agent };
+  const check = /^(?:- )?Check: (.+)$/m.exec(section)?.[1]?.trim().replace(/^`(.*)`$/, "$1");
+  return { section, agent, check };
+}
+
+export async function checkTask(repo: Identity, task: Task) {
+  const cwd = taskFolder(repo, task.id);
+  if (!worktreeExists(repo, cwd, task.id)) throw new Error(`Start the builder for ${task.id} first.`);
+  const { check } = await taskInstructions(repo.root, task);
+  if (!check) throw new Error(`Add a Check command for ${task.id}.`);
+  const tip = taskTip(repo.root, task.id);
+  const clean = () => git(cwd, "status", "--porcelain", "--untracked-files=all") === "";
+  if (!clean()) throw new Error(`Clean the worktree for ${task.id} before you check it.`);
+  recordTaskProof(repo.root, task.id, "checked");
+  const argv = process.platform === "win32" ? [process.env.ComSpec ?? "cmd.exe", "/d", "/s", "/c", check]
+    : ["sh", "-c", check];
+  const child = Bun.spawn(argv, { cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+  if (await child.exited !== 0 || !clean()) {
+    if (taskTip(repo.root, task.id) === tip) recordTaskProof(repo.root, task.id, "checked");
+    throw new Error(`The check for ${task.id} failed or left worktree changes.`);
+  }
+  recordTaskProof(repo.root, task.id, "checked", tip);
+  return tip;
 }

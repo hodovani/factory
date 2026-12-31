@@ -181,24 +181,26 @@ export function pullStatus(pr: {
   return { number: pr.number, title: pr.title, headRefName: pr.headRefName, total: checks.length, passed, failed };
 }
 
-async function github(repo: Identity, data: ViewData) {
+export async function github(repo: Identity, data: ViewData, run = command, hasGh = Boolean(Bun.which("gh"))) {
   const { now } = data;
   const dayAgo = now - 86_400_000;
   const cron = await schedules(repo.root, now);
-  const remotes = await command(repo.root, ["git", "remote", "-v"]);
-  const enabled = Boolean(Bun.which("gh") && /github\.com(?=[/:])/i.test(remotes));
+  const remotes = await run(repo.root, ["git", "remote", "-v"]);
+  const enabled = hasGh && /github\.com(?=[/:])/i.test(remotes);
+  let mergedAvailable = false;
   if (enabled) {
     try {
       const [open, merged, runs] = await Promise.all([
-        command(repo.root, ["gh", "pr", "list", "--limit", "1000", "--json", "number,title,headRefName,statusCheckRollup"]),
-        command(repo.root, ["gh", "pr", "list", "--limit", "1000", "--state", "merged", "--search",
+        run(repo.root, ["gh", "pr", "list", "--limit", "1000", "--json", "number,title,headRefName,statusCheckRollup"]),
+        run(repo.root, ["gh", "pr", "list", "--limit", "1000", "--state", "merged", "--search",
           `merged:>=${new Date(dayAgo).toISOString()}`, "--json", "mergedAt"]),
-        cron.length ? command(repo.root, ["gh", "run", "list", "--all", "--event", "schedule", "--limit",
+        cron.length ? run(repo.root, ["gh", "run", "list", "--all", "--event", "schedule", "--limit",
           "100", "--json", "name,workflowName,createdAt,conclusion"]).then(JSON.parse).catch(() => undefined) : undefined,
       ]);
       data.pulls = (JSON.parse(open) as Parameters<typeof pullStatus>[0][]).map(pullStatus);
       data.activity = { kind: "merged", times: (JSON.parse(merged) as { mergedAt: string }[])
         .map((pr) => Date.parse(pr.mergedAt)).filter((at) => at >= dayAgo) };
+      mergedAvailable = true;
       for (const schedule of cron) {
         const run = runs?.find((item: { workflowName: string; name: string }) =>
           [item.workflowName, item.name].some((name) => name === schedule.workflow ||
@@ -213,8 +215,8 @@ async function github(repo: Identity, data: ViewData) {
       data.warnings.github = data.pulls ? "GitHub data is stale" : "GitHub unavailable";
     }
   }
-  if (!data.activity || !enabled) {
-    const commits = await command(repo.root, ["git", "log", `--since=${new Date(dayAgo).toISOString()}`, "--format=%ct"])
+  if (!mergedAvailable) {
+    const commits = await run(repo.root, ["git", "log", `--since=${new Date(dayAgo).toISOString()}`, "--format=%ct"])
       .catch(() => "");
     data.activity = { kind: "commits", times: commits.split("\n").filter(Boolean).map((time) => Number(time) * 1000) };
   }

@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { isBlocked, type Question, type Terminal } from "./state.ts";
 import { backlog } from "./tasks.ts";
 import { activeTasks, agentStatus } from "./watchdog.ts";
+import { uncertainDelivery } from "./messages.ts";
 import type { Pull, Usage, ViewData } from "./view-data.ts";
 
 type Color = "gray" | "yellow" | "red" | "green" | "blue" | "magenta" | "bold" | "heading";
@@ -106,6 +107,9 @@ function sections(data: ViewData, selected: Selection): Section[] {
     if (rows.length) sectionList.push({ title, note, rows, priority });
   };
   const health = Object.values(data.warnings).map((warning) => R(P(warning, "red")));
+  for (const [id, delivery] of Object.entries(state?.pending ?? {})) {
+    if (uncertainDelivery(delivery, now)) health.push(R(P(`Delivery ${id} needs a person. Check the agent's draft.`, "yellow")));
+  }
   const counts = (kind: string) => relevant.filter((agent) => statusOf(agent) === kind).length;
   const watchdog = terminals.some((agent) => agent.state === "live" && agent.labels?.role === "watchdog");
   if (state || data.checked) health.push(R(P(`${counts("crashed")} crashed · ${counts("stalled")} stalled · watchdog ${watchdog ? "on" : "off"}`)));

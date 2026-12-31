@@ -48,7 +48,8 @@ export type Question = {
   id: string; from: string; name: string; text: string; why: string; options: string[];
   onlyUser: boolean; at: number; answer?: { text: string; source: "rule" | "user"; at: number };
 };
-export type Delivery = { to: string; text: string; caller?: string; first?: boolean };
+export type Paste = { terminal: string; turn: number; at: number; sending?: boolean; nudged?: boolean };
+export type Delivery = { to: string; text: string; caller?: string; first?: boolean; pasted?: Paste };
 export type TaskRun = {
   agent: string; start: number; end?: number; review?: string; worktree: string;
   feature: string; startedBy?: string;
@@ -64,6 +65,7 @@ export type FleetState = {
   intentional: Record<string, boolean>;
   reactions: Record<string, number>;
   reports: Record<string, number>;
+  deliveryLease?: { owner: string; until: number };
 };
 
 const empty = (): FleetState => ({

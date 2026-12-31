@@ -52,7 +52,7 @@ async function submit(repo: Identity, id: string, input: string) {
     const actor = caller ? await client.call<Terminal>("terminal.get", { terminal: caller }) : undefined;
     await state.change((doc) => answer(doc, id, input, actor, repo.name));
     const live = await terminals(client.call, repo.name);
-    if (!live.some((agent) => agent.labels?.role === "watchdog")) await flushDeliveries(state, repo, live);
+    if (!live.some((agent) => agent.labels?.role === "watchdog")) await flushDeliveries(state, live);
   } finally { client.close(); }
 }
 

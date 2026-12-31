@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { HcError, type Rpc } from "./hc.ts";
-import { isBlocked, type Delivery, type FleetState, type Pulse, type State, type Terminal } from "./state.ts";
+import { isBlocked, type Delivery, type FleetState, type Paste, type Pulse, type State, type Terminal } from "./state.ts";
 
 export function clean(text: string): string {
   return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
@@ -178,29 +178,46 @@ export function retryable(error: unknown): boolean {
     error.kind === "status_mismatch" || error.message.includes("its output has not settled"));
 }
 
-export async function deliver(rpc: Rpc, item: Delivery, terminal: string): Promise<boolean> {
+export async function deliver(rpc: Rpc, item: Delivery, terminal: string, options: {
+  checkpoint?: (paste: Paste | undefined) => Promise<void>;
+  pause?: (ms: number) => Promise<void>;
+} = {}): Promise<boolean> {
   const target = { terminal, caller: item.caller };
   const before = await rpc<Terminal>("terminal.get", target);
   if (before.state !== "live" || isBlocked(before)) return false;
-  if (item.first && (before.status
-    ? !["idle", "done"].includes(before.status.state)
-    : Object.keys(before.records ?? {}).length > 0 || Date.now() - before.created_ms < 5000)) return false;
+  const resuming = item.pasted?.terminal === terminal;
+  let paste = resuming ? item.pasted : undefined;
+  if (!paste) {
+    if (item.first && (before.status
+      ? !["idle", "done"].includes(before.status.state)
+      : Object.keys(before.records ?? {}).length > 0 || Date.now() - before.created_ms < 5000)) return false;
+    paste = { terminal, turn: before.turn ?? 0, at: Date.now(), sending: true };
+    await options.checkpoint?.(paste);
+    try {
+      const sent = await rpc<{ started?: boolean | null }>("terminal.send", { ...target, text: item.text });
+      if (sent?.started === true || (!before.status && sent?.started == null)) return true;
+    } catch (error) {
+      if (retryable(error)) { await options.checkpoint?.(undefined); return false; }
+      throw error;
+    }
+    paste = { ...paste, sending: false };
+    await options.checkpoint?.(paste);
+    await (options.pause ?? Bun.sleep)(3000);
+  }
+  const after = resuming ? before : await rpc<Terminal>("terminal.get", target);
+  if ((after.turn ?? 0) > paste.turn) return true;
+  if (after.state !== "live" || isBlocked(after) || after.status?.state !== "idle" || paste.sending || paste.nudged) return false;
+  await options.checkpoint?.({ ...paste, nudged: true });
   try {
-    await rpc("terminal.send", { ...target, text: item.text });
+    await rpc("terminal.keys", { ...target, keys: ["enter"] });
   } catch (error) {
-    if (retryable(error)) return false;
+    if (retryable(error)) { await options.checkpoint?.(paste); return false; }
     throw error;
   }
-  // The text arrived. A failed follow-up check must not cause another send.
-  try {
-    await Bun.sleep(3000);
-    const after = await rpc<Terminal>("terminal.get", target);
-    if (after.state === "live" && !isBlocked(after) && after.status?.state === "idle" &&
-        (after.turn ?? 0) <= (before.turn ?? 0)) {
-      await rpc("terminal.keys", { ...target, keys: ["enter"] });
-    }
-  } catch (error) {
-    console.error(`Check whether the agent started. ${error instanceof Error ? error.message : String(error)}`);
-  }
-  return true;
+  const submitted = await rpc<Terminal>("terminal.get", target);
+  return (submitted.turn ?? 0) > paste.turn;
+}
+
+export function uncertainDelivery(item: Delivery, now = Date.now()) {
+  return Boolean(item.pasted && (item.pasted.sending || item.pasted.nudged) && now - item.pasted.at >= 15_000);
 }

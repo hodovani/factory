@@ -1,8 +1,8 @@
-import { deliver, drainOutboxes } from "./messages.ts";
+import { randomUUID } from "node:crypto";
+import { deliver, drainOutboxes, uncertainDelivery } from "./messages.ts";
 import { HcConnectionError } from "./hc.ts";
-import { isBlocked, terminals, type FleetState, type Identity, type State, type Terminal } from "./state.ts";
+import { isBlocked, terminals, type Delivery, type FleetState, type Identity, type State, type Terminal } from "./state.ts";
 import { backlog, readTasks, type Task } from "./tasks.ts";
-import { fleetLock } from "./worktrees.ts";
 
 export function activeTasks(agents: Terminal[]) {
   return new Set(agents.filter((agent) => agent.state === "live" &&
@@ -67,30 +67,81 @@ export function collectNotices(doc: FleetState, agents: Terminal[], tasks: Task[
     if (signature) doc.pending.ready = { to: "@lead", text: `Fleet watchdog: A builder slot is free. Ready tasks: ${signature}.` };
     else delete doc.pending.ready;
   }
+  for (const [id, delivery] of Object.entries(doc.pending)) {
+    if (delivery.to === "@lead" || !uncertainDelivery(delivery, now) || doc.notices[`delivery-${id}`]) continue;
+    doc.notices[`delivery-${id}`] = "reported";
+    doc.pending[`delivery-notice-${id}`] = { to: "@lead",
+      text: `Fleet watchdog: Delivery ${id} needs a person. Open its agent and check the draft.` };
+  }
 }
 
-export async function flushDeliveries(state: State, repo: Identity, agents: Terminal[]) {
-  await fleetLock(repo, "delivery", async () => {
+const leaseMs = 30_000;
+
+export function claimDelivery(doc: FleetState, owner: string, now: number) {
+  if (!Object.keys(doc.pending).length || (doc.deliveryLease && doc.deliveryLease.until > now &&
+      doc.deliveryLease.owner !== owner)) return false;
+  doc.deliveryLease = { owner, until: now + leaseMs };
+  return true;
+}
+
+export function sameDelivery(current: Delivery | undefined, expected: Delivery) {
+  return current?.to === expected.to && current.text === expected.text &&
+    current.caller === expected.caller && current.first === expected.first &&
+    current.pasted?.terminal === expected.pasted?.terminal &&
+    current.pasted?.turn === expected.pasted?.turn && current.pasted?.at === expected.pasted?.at &&
+    current.pasted?.sending === expected.pasted?.sending && current.pasted?.nudged === expected.pasted?.nudged;
+}
+
+export async function flushDeliveries(state: State, agents: Terminal[], only?: string) {
+  if (!Object.keys((await state.read()).value.pending).length) return;
+  const owner = randomUUID();
+  if (!await state.change((doc) => claimDelivery(doc, owner, Date.now()))) return;
+  const timer = setInterval(() => {
+    void state.change((doc) => {
+      if (doc.deliveryLease?.owner === owner) doc.deliveryLease.until = Date.now() + leaseMs;
+    }).catch(() => {});
+  }, leaseMs / 3);
+  try {
     const { value } = await state.read();
     const live = agents.filter((agent) => agent.state === "live");
     const lead = live.find((agent) => agent.labels?.role === "lead");
     const pending = Object.entries(value.pending);
     const first = new Set(pending.filter(([, item]) => item.first).map(([, item]) => item.to));
+    const waiting = new Set<string>();
     for (const [key, item] of pending) {
       const target = item.to === "@lead" ? lead : live.find((agent) => agent.address === item.to);
-      if (!target || (!item.first && first.has(target.address))) continue;
+      if ((only && key !== only) || !target || waiting.has(target.address) || (!item.first && first.has(target.address))) continue;
+      let expected = item;
       try {
         const caller = live.some((agent) => agent.address === item.caller) ? item.caller : undefined;
-        if (!await deliver(state.rpc, { ...item, caller }, target.address)) continue;
+        const sent = await deliver(state.rpc, { ...item, caller }, target.address, {
+          checkpoint: async (paste) => {
+            const next = { ...expected, pasted: paste };
+            const saved = await state.change((doc) => {
+              if (doc.deliveryLease?.owner !== owner || !sameDelivery(doc.pending[key], expected)) return false;
+              doc.pending[key] = next;
+              return true;
+            });
+            if (!saved) throw new Error("The queued message changed during delivery.");
+            expected = next;
+          },
+        });
+        if (!sent) { waiting.add(target.address); continue; }
         await state.change((doc) => {
-          if (JSON.stringify(doc.pending[key]) === JSON.stringify(item)) delete doc.pending[key];
+          if (doc.deliveryLease?.owner === owner && sameDelivery(doc.pending[key], expected)) delete doc.pending[key];
         });
         if (item.first) first.delete(target.address);
       } catch (error) {
+        waiting.add(target.address);
         console.error(`Delivery to ${target.name ?? target.address} is pending. ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-  });
+  } finally {
+    clearInterval(timer);
+    await state.change((doc) => {
+      if (doc.deliveryLease?.owner === owner) delete doc.deliveryLease;
+    });
+  }
 }
 
 export async function watchdog(state: State, repo: Identity, builders: number, stalledMinutes: number) {
@@ -107,7 +158,7 @@ export async function watchdog(state: State, repo: Identity, builders: number, s
         }
         collectNotices(doc, agents, tasks, builders, stalledMinutes, Date.now());
       });
-      await flushDeliveries(state, repo, agents);
+      await flushDeliveries(state, agents);
       lastError = "";
     } catch (error) {
       if (error instanceof HcConnectionError) throw error;

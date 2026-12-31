@@ -18,8 +18,16 @@ async function standIn(role: string) {
   process.stdin.setRawMode(true);
   let input = "";
   let asked = false;
+  let assigned = false;
   for await (const chunk of process.stdin) {
     input += chunk.toString();
+    if (role === "lead" && !assigned && input.includes("Lead the fleet for")) {
+      assigned = true;
+      status("working");
+      run(process.cwd(), "bun", "fleet", "start", "builder", "--task", "T001");
+      status("done");
+      input = "";
+    }
     if (role === "builder" && !asked && input.includes("Task: T001")) {
       asked = true;
       status("working");
@@ -34,6 +42,7 @@ async function standIn(role: string) {
       input = "";
     }
     if (role === "reviewer" && input.includes("Review command: git diff")) {
+      status("working");
       run(process.cwd(), "bun", "fleet", "report", "Fixture review passed.");
       status("done");
       input = "";
@@ -119,8 +128,8 @@ async function smoke() {
       }
       view.start();
       await waitFor(async () => view.data.checked, "view subscription");
-      run(root, "bun", "fleet", "start", "builder", "--task", "T001");
       const worktree = taskFolder(repo, "T001");
+      await waitFor(async () => await Bun.file(join(worktree, ".git")).exists() ? true : undefined, "lead task launch");
       if (identify(worktree).name !== repo.name) throw new Error("Worktree identity differs from clone identity.");
       const question = await waitFor(async () => {
         const { value } = await state.read();
@@ -139,14 +148,28 @@ async function smoke() {
         });
         if (await interactive.exited !== 0) throw new Error("The interactive view exited with an error.");
       } else {
+        const watchdog = (await terminals(state.rpc, repo.name)).find((terminal) => terminal.labels?.role === "watchdog");
+        if (!watchdog) throw new Error("The fixture has no watchdog to restart.");
+        await state.rpc("terminal.kill", { terminal: watchdog.address });
+        await state.change((doc) => {
+          doc.deliveryLease = { owner: "stopped-fixture-watchdog", until: Date.now() + 2500 };
+        });
         run(root, "bun", "fleet", "answer", question.id, "1");
+        if (!(await state.read()).value.pending[`answer-${question.id}`]) {
+          throw new Error("The answer did not stay queued while the watchdog was stopped.");
+        }
+        run(root, "bun", "fleet", "up", "specs/001-smoke");
+        const replacement = (await terminals(state.rpc, repo.name)).find((terminal) => terminal.labels?.role === "watchdog");
+        if (!replacement || replacement.address === watchdog.address) throw new Error("The watchdog did not restart.");
       }
       await waitFor(async () => (await state.read()).value.reports[question.from], "the answer delivery");
       await writeFile(join(worktree, "result.txt"), "Smoke test result\n");
       run(worktree, "git", "add", "result.txt");
       run(worktree, "git", "commit", "-m", "Add smoke result");
+      run(root, "bun", "fleet", "check-task", "T001");
       run(root, "bun", "fleet", "start", "reviewer", "--task", "T001");
       await waitFor(async () => (await state.read()).value.tasks.T001.review, "the review report");
+      run(root, "bun", "fleet", "review-task", "T001", run(worktree, "git", "rev-parse", "HEAD").trim(), "pass");
       run(root, "git", "merge", "--no-ff", "--no-edit", "T001");
       run(root, "bun", "fleet", "finish", "T001");
       if (await Bun.file(join(worktree, "result.txt")).exists()) throw new Error("Finish kept a clean worktree.");
@@ -170,6 +193,12 @@ async function smoke() {
       }
       run(root, "bun", "fleet", "down");
       if ((await terminals(state.rpc, repo.name)).length) throw new Error("Down left a fleet terminal running.");
+      run(root, "bun", "fleet", "start", "reviewer", "Review command: git diff HEAD");
+      const standalone = (await terminals(state.rpc, repo.name)).find((terminal) => terminal.labels?.role === "reviewer");
+      if (!standalone || (await state.read()).value.pending[`first-${standalone.address}`]) {
+        throw new Error("The stand-alone reviewer did not acknowledge its first task.");
+      }
+      run(root, "bun", "fleet", "down");
       console.log("Isolated smoke passed: up twice, start, pulse, ask, answer, report, review, merge, finish, and down.");
     } catch (error) {
       for (const terminal of await terminals(state.rpc, repo.name, true)) {
