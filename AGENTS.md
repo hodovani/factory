@@ -22,6 +22,23 @@ Read `specs/001-fleet/spec.md` before you change fleet behavior.
 - Run the checks for the current step. Report each command and its result.
 - If a check fails twice, stop. Report the two failures to the user.
 
+## Fleet commands
+
+- Run `bun fleet up specs/<name>` on a feature branch to start the lead and watchdog.
+- Run `bun fleet backlog` to see which tasks are ready, waiting, or held.
+- Start a task with `bun fleet start builder --task T002`.
+- Start a review with `bun fleet start reviewer --task T002`.
+- Add `--agent codex` to select an agent from the fleet config.
+- Report progress with `bun fleet pulse <step> "text" --progress 60`.
+- Ask with `bun fleet ask "question" --why "reason" --option "First" --option "Second"`.
+- Put the recommended option first. Add `--only-user` for a decision that needs the maintainer. End your turn after you ask.
+- Run `bun fleet answer Q1 2` to select an option. You can also enter text.
+- Run `bun fleet report "result, files, checks, open questions"` to report to the lead.
+- Use `bun fleet send t002 "text"` when you are the lead.
+- If an agent needs a person, ask the maintainer to open it with `hc attach <name>`.
+- Run `bun fleet finish T002` after the branch merges into the feature branch.
+- Run `bun fleet down` to stop this clone's fleet.
+
 ## Git and data
 
 - The lead merges task branches into the feature branch after review and checks pass.

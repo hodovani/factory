@@ -1,10 +1,10 @@
 # Fleet task list
 
 - [x] T001 Build local task tracking
-- [ ] T002 Define clone identity and shared state (after T001)
-- [ ] T003 Add pulse, question, answer, and report commands (after T002)
-- [ ] T004 Add task worktrees and the builder limit (after T003)
-- [ ] T005 Add the watchdog and fleet startup and shutdown (after T004)
+- [x] T002 Define clone identity and shared state (after T001)
+- [x] T003 Add pulse, question, answer, and report commands (after T002)
+- [x] T004 Add task worktrees and the builder limit (after T003)
+- [x] T005 Add the watchdog and fleet startup and shutdown (after T004)
 - [ ] T006 [P] Collect live view data (after T005)
 - [ ] T007 [P] Format fleet data for the terminal (after T005)
 - [ ] T008 Connect the live view and verify the fleet workflow (after T006, T007)

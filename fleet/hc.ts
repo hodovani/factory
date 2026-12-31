@@ -9,8 +9,10 @@ export class HcError extends Error {
   }
 }
 
-export function connect() {
-  const child = spawn("hc", ["connect"], { stdio: ["pipe", "pipe", "inherit"] });
+export class HcConnectionError extends Error {}
+
+export function connect(quiet = false) {
+  const child = spawn("hc", ["connect"], { env: process.env, stdio: ["pipe", "pipe", quiet ? "ignore" : "inherit"] });
   const lines = createInterface({ input: child.stdout });
   let nextId = 0;
   let failure: Error | undefined;
@@ -21,7 +23,7 @@ export function connect() {
   }>();
 
   function fail(error: Error) {
-    failure ??= error;
+    failure ??= new HcConnectionError(error.message);
     for (const request of pending.values()) {
       clearTimeout(request.timer);
       request.reject(failure);
