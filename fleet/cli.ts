@@ -6,6 +6,8 @@ import { git, identify, isBlocked as blocked, State, terminals, type Identity, t
 import { acceptMessage, answer, clean, deliver, envelope, parseMessage, writeOutbox } from "./messages.ts";
 import { activeTasks, flushDeliveries, watchdog } from "./watchdog.ts";
 import { branch, createWorktree, fleetLock, removeWorktree, taskInstructions, taskFolder, worktreeExists } from "./worktrees.ts";
+import { claudeStatus } from "./view-data.ts";
+import { fleetView } from "./view.ts";
 
 const roles = ["lead", "builder", "reviewer", "critic"] as const;
 type Role = typeof roles[number];
@@ -138,7 +140,7 @@ function terminalName(repo: Identity, suffix: string) {
 }
 
 async function launch(state: State, repo: Identity, role: Role | "watchdog", name: string,
-  cwd: string, line: string, task: string, agent: string, caller?: string) {
+  cwd: string, line: string, task: string, agent: string, caller?: string, feature?: string) {
   return state.rpc<Terminal>("terminal.run", {
     name, cwd, line, outlive_parent: true, no_notify: true,
     env: {
@@ -146,7 +148,7 @@ async function launch(state: State, repo: Identity, role: Role | "watchdog", nam
       ...Object.fromEntries(["HC_SESSION", "HC_SOCKET", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]
         .flatMap((key) => process.env[key] ? [[key, process.env[key]]] : [])),
     },
-    labels: { fleet: repo.name, role, agent, task },
+    labels: { fleet: repo.name, role, agent, task, ...(feature ? { branch: feature } : {}) },
     parent: caller, caller,
   });
 }
@@ -246,8 +248,14 @@ export async function main([command, ...args]: string[]) {
     return setup(parseConfig(await Bun.file(join(root, "fleet.config.json")).json()));
   }
   const repo = identify(process.cwd());
+  if (command === "claude-status" && args.length === 0) return claudeStatus(repo.root);
+  if (command === "view") {
+    const config = parseConfig(await Bun.file(join(repo.root, "fleet.config.json")).json());
+    return fleetView(repo, args, config.stalledMinutes);
+  }
   const caller = process.env.HC_TERMINAL_ID || undefined;
-  const client = connect(["backlog", "pulse", "ask", "report", "finish"].includes(command));
+  const canQueue = ["pulse", "ask", "report"].includes(command);
+  const client = connect(canQueue || ["backlog", "finish"].includes(command), undefined, canQueue ? 1500 : undefined);
   const state = new State(client.call, repo.name);
   try {
     if (command === "backlog" && args.length === 0) {
@@ -351,7 +359,8 @@ export async function main([command, ...args]: string[]) {
       if (!/^specs\/[a-zA-Z0-9_-]+$/.test(args[0]) || !await Bun.file(join(repo.root, args[0], "spec.md")).exists()) {
         throw new Error("Select a spec directory such as specs/001-fleet.");
       }
-      if (branch(repo.root) === "main") throw new Error("Switch to a feature branch before you start the fleet.");
+      const feature = branch(repo.root);
+      if (feature === "main") throw new Error("Switch to a feature branch before you start the fleet.");
       await fleetLock(repo, "launch", async () => {
         const live = await terminals(state.rpc, repo.name);
         if (!live.some((agent) => agent.labels?.role === "watchdog")) {
@@ -363,30 +372,21 @@ export async function main([command, ...args]: string[]) {
           const name = terminalName(repo, "lead");
           const instructions = validateRole(await Bun.file(join(repo.root, "roles", "lead.md")).text());
           const lead = await launch(state, repo, "lead", name, repo.root,
-            config.agents[agent].start, args[0], agent, caller);
+            config.agents[agent].start, args[0], agent, caller, feature);
           await state.change((doc) => {
             doc.pending[`first-${lead.address}`] = { to: lead.address, caller, first: true,
               text: `${instructions}\n\nLead the fleet for ${args[0]}. Follow .agents/skills/fleet/SKILL.md.` };
           });
         }
       });
-      const live = await terminals(state.rpc, repo.name);
-      for (const agent of live) {
-        const name = agent.name ?? agent.address;
-        console.log(blocked(agent) ? `${name} needs a person. Run hc attach ${name}.`
-          : `${name}  ${agent.status?.state ?? "running"}`);
-      }
-      const { value } = await state.read();
-      for (const question of Object.values(value.questions).filter((question) => !question.answer)) {
-        console.log(`${question.id}  ${question.text}`);
-      }
-      console.log(formatBacklog(backlog(await readTasks(repo.root), activeTasks(live))));
-      return;
+      const actor = caller ? await state.rpc<Terminal>("terminal.get", { terminal: caller }) : undefined;
+      client.close();
+      return await fleetView(repo, actor?.labels?.role ? ["--once"] : [], config.stalledMinutes);
     }
     if (command === "start" && args[0] && isRole(args[0])) {
       return await startAgent(state, repo, config, args[0], args.slice(1), caller);
     }
-    throw new Error("Use setup, start, backlog, finish, pulse, ask, report, send, answer, watchdog, up, or down.");
+    throw new Error("Use setup, start, backlog, finish, pulse, ask, report, send, answer, watchdog, up, down, view, or claude-status.");
   } finally {
     client.close();
   }

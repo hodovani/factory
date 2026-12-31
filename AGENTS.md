@@ -25,6 +25,7 @@ Read `specs/001-fleet/spec.md` before you change fleet behavior.
 ## Fleet commands
 
 - Run `bun fleet up specs/<name>` on a feature branch to start the lead and watchdog.
+- Run `bun fleet view` in a terminal to see the fleet. Use `--once` for plain text and `--demo` for sample data.
 - Run `bun fleet backlog` to see which tasks are ready, waiting, or held.
 - Start a task with `bun fleet start builder --task T002`.
 - Start a review with `bun fleet start reviewer --task T002`.

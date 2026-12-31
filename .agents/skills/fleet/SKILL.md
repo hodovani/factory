@@ -19,11 +19,11 @@ Find the first step that is not done, and continue there. The files tell you: a 
 4. **Grill.** Follow `.agents/skills/grill/SKILL.md`. Go there directly after the spec.
 5. **Plan.** Follow `.agents/skills/plan/SKILL.md`.
 6. **Approval.** Show the decisions, tasks, and agents. Ask the user to approve the plan. Then commit the spec and tasks.
-7. **Start.** Run `bun fleet up specs/<name>`. Tell the user to check the questions. The lead continues the work.
+7. **Start.** Run `bun fleet up specs/<name>`. Tell the user to check the questions in `bun fleet view`. The lead continues the work.
 
 ## When the user asks how it goes
 
-Run `bun fleet up specs/<name>` for the status of the fleet. Say what is done, what runs, and what needs the user.
+Run `bun fleet view --once` for the status of the fleet. Say what is done, what runs, and what needs the user.
 When all tasks are done, check the result against the spec. Report what is missing. Tell the user that they can merge to main.
 If a mistake came back more than once, offer a rule for `AGENTS.md`.
 
@@ -31,7 +31,7 @@ If a mistake came back more than once, offer a rule for `AGENTS.md`.
 
 You start, check and merge. You do not write feature code. You work in the main checkout, on the feature branch.
 
-1. Run `bun fleet backlog` to see which tasks are ready.
+1. Run `bun fleet view --once` to see the agents, tasks, and questions.
 2. Start each ready task while a place is free: `bun fleet start builder --task T001`. It makes a worktree and a branch with the name of the task. If the task names an agent, for example `Agent: codex`, add `--agent codex`. The same goes for a reviewer.
 3. Say what you do: `bun fleet pulse wait "T002 and T003 are running"`.
 4. Wait: `hc wait --children any`. Do not use sleep.

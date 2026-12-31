@@ -43,7 +43,7 @@ export async function terminals(rpc: Rpc, fleet: string, all = false) {
   return result.terminals.filter((terminal) => terminal.labels?.fleet === fleet);
 }
 
-export type Pulse = { step: string; text: string; progress?: number; at: number };
+export type Pulse = { step: string; text: string; progress?: number; at: number; publishedAt?: number };
 export type Question = {
   id: string; from: string; name: string; text: string; why: string; options: string[];
   onlyUser: boolean; at: number; answer?: { text: string; source: "rule" | "user"; at: number };
@@ -84,7 +84,9 @@ export class State {
   async change<T>(update: (state: FleetState) => T): Promise<T> {
     for (let attempt = 0; attempt < 20; attempt++) {
       const { value, version } = await this.read();
+      const previous = JSON.stringify(value);
       const result = update(value);
+      if (JSON.stringify(value) === previous) return result;
       try {
         await this.rpc("doc.set", { name: this.name, value, version });
         return result;

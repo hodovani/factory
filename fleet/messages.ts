@@ -99,7 +99,7 @@ export async function acceptMessage(state: State, item: Envelope, sender: Termin
     doc.seen[item.id] = true;
     const { message, from, at } = item;
     if (message.kind === "pulse") {
-      const pulse: Pulse = { step: message.step, text: message.text, progress: message.progress, at };
+      const pulse: Pulse = { step: message.step, text: message.text, progress: message.progress, at, publishedAt: Date.now() };
       if ((doc.pulses[from]?.at ?? 0) <= at) doc.pulses[from] = pulse;
       return;
     }

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect } from "./hc.ts";
 import { identify, State, terminals } from "./state.ts";
+import { ViewSource } from "./view-data.ts";
 import { taskFolder } from "./worktrees.ts";
 
 function run(cwd: string, ...args: string[]) {
@@ -69,6 +70,7 @@ async function smoke() {
       if (entry.isFile()) await cp(join(source, "fleet", entry.name), join(root, "fleet", entry.name));
     }
     await cp(join(source, "roles"), join(root, "roles"), { recursive: true });
+    await writeFile(join(root, ".gitignore"), ".fleet/\n");
     const spec = join(root, "specs", "001-smoke");
     await mkdir(spec, { recursive: true });
     await writeFile(join(spec, "spec.md"), "# Smoke test\n");
@@ -92,7 +94,22 @@ async function smoke() {
     const repo = identify(root);
     const client = connect();
     const state = new State(client.call, repo.name);
+    const observed = new Map<string, number>();
+    const view = new ViewSource(repo, 15, () => {
+      for (const [id, pulse] of Object.entries(view.data.state?.pulses ?? {})) {
+        if (!observed.has(id)) observed.set(id, Date.now() - (pulse.publishedAt ?? pulse.at));
+      }
+    });
     try {
+      const fixtureInput = JSON.stringify({ rate_limits: {
+        primary: { window_minutes: 300, used_percent: 24 },
+      }, unrelated: "Discard this field" });
+      const pipe = Bun.spawnSync(["bun", "fleet", "claude-status"], {
+        cwd: root, env: process.env, stdin: Buffer.from(fixtureInput), stdout: "pipe", stderr: "pipe",
+      });
+      if (pipe.exitCode !== 0) throw new Error(pipe.stderr.toString());
+      const usage = await Bun.file(join(root, ".fleet", "claude-usage.json")).json();
+      if (JSON.stringify(usage) !== '[{"windowMinutes":300,"percent":24}]') throw new Error("Claude usage pipe returned the wrong data.");
       const first = run(root, "bun", "fleet", "up", "specs/001-smoke");
       const second = run(root, "bun", "fleet", "up", "specs/001-smoke");
       const live = await terminals(state.rpc, repo.name);
@@ -100,6 +117,8 @@ async function smoke() {
         console.error(first.trim(), second.trim(), repo.name, run(root, "hc", "ls", "--all", "--table"));
         throw new Error(`Expected one live lead and one live watchdog. Found ${live.length} live terminals.`);
       }
+      view.start();
+      await waitFor(async () => view.data.checked, "view subscription");
       run(root, "bun", "fleet", "start", "builder", "--task", "T001");
       const worktree = taskFolder(repo, "T001");
       if (identify(worktree).name !== repo.name) throw new Error("Worktree identity differs from clone identity.");
@@ -109,7 +128,19 @@ async function smoke() {
           ? value.questions.Q1 : undefined;
       }, "the builder pulse and question");
       if (!question.onlyUser) throw new Error("The question lost its maintainer-only flag.");
-      run(root, "bun", "fleet", "answer", question.id, "1");
+      const delay = await waitFor(async () => observed.get(question.from), "pulse in the subscribed view");
+      if (delay >= 1000) throw new Error(`The stand-in pulse reached the live view after ${delay} ms.`);
+      console.log(`Stand-in pulse reached the subscribed view in ${delay} ms.`);
+      if (process.argv.includes("--manual")) {
+        if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("Run the manual check in an interactive terminal.");
+        console.log("Press Tab, then 1. Press Down and select the builder, then press Enter. Press Ctrl+\\ to return, then q.");
+        const interactive = Bun.spawn(["bun", "fleet", "view"], {
+          cwd: root, env: process.env, stdin: "inherit", stdout: "inherit", stderr: "inherit",
+        });
+        if (await interactive.exited !== 0) throw new Error("The interactive view exited with an error.");
+      } else {
+        run(root, "bun", "fleet", "answer", question.id, "1");
+      }
       await waitFor(async () => (await state.read()).value.reports[question.from], "the answer delivery");
       await writeFile(join(worktree, "result.txt"), "Smoke test result\n");
       run(worktree, "git", "add", "result.txt");
@@ -123,6 +154,20 @@ async function smoke() {
       if ((await terminals(state.rpc, repo.name)).some((agent) => agent.labels?.task === "T001")) {
         throw new Error("Finish left a task agent running.");
       }
+      if (process.argv.includes("--real-pulse")) {
+        const agent = await state.rpc<{ address: string }>("terminal.run", {
+          name: `${repo.hash}-codex-pulse`, cwd: root, outlive_parent: true, no_notify: true,
+          env: Object.fromEntries(["PATH", "HC_SESSION", "XDG_STATE_HOME", "XDG_CONFIG_HOME"]
+            .flatMap((key) => process.env[key] ? [[key, process.env[key]]] : [])),
+          labels: { fleet: repo.name, role: "builder", agent: "codex" },
+          argv: ["codex", "--no-daemon", "-c", "check_for_update_on_startup=false", "exec",
+            "--sandbox", "workspace-write",
+            'Run exactly this command once: bun fleet pulse check "Live Codex smoke pulse" --progress 60. Wait for the command to exit. If the tool returns a running session ID, poll that session until it exits. Then report the result.'],
+        });
+        const delay = await waitFor(async () => observed.get(agent.address), "Codex pulse in the subscribed view");
+        if (delay >= 1000) throw new Error(`The Codex pulse reached the live view after ${delay} ms.`);
+        console.log(`Codex pulse reached the subscribed view in ${delay} ms.`);
+      }
       run(root, "bun", "fleet", "down");
       if ((await terminals(state.rpc, repo.name)).length) throw new Error("Down left a fleet terminal running.");
       console.log("Isolated smoke passed: up twice, start, pulse, ask, answer, report, review, merge, finish, and down.");
@@ -133,6 +178,7 @@ async function smoke() {
       }
       throw error;
     } finally {
+      view.close();
       client.close();
     }
   } finally {
